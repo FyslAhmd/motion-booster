@@ -448,7 +448,7 @@ export default function ClientDashboardView() {
       bg: "bg-red-50",
     },
     {
-      label: "Daily Spend",
+      label: "Today's Spend",
       value: dailySpendUSD != null ? fmtUSD(dailySpendUSD) : "—",
       icon: TrendingUp,
       color: "text-green-600",

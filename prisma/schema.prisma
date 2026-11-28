@@ -80,6 +80,7 @@ model User {
   accountEntriesCreated UserAccountEntry[] @relation("AccountEntriesCreatedByAdmin")
   activityHistory     ActivityHistory[]
   notifications      Notification[]
+  dailySpendSnapshots DailySpendSnapshot[]
 
   @@index([email])
   @@index([username])
@@ -588,4 +589,27 @@ model MetaStatusRequest {
   @@index([metaObjectId, state])
   @@index([state, createdAt])
   @@map("meta_status_requests")
+}
+
+// ─── DAILY SPEND SNAPSHOTS (Email & Dashboard Parity) ─
+
+model DailySpendSnapshot {
+  id               String    @id @default(cuid())
+  userId           String    @map("user_id")
+  dateStr          String    @map("date_str")
+  totalSpendUsd    Decimal   @map("total_spend_usd") @db.Decimal(14, 2)
+  totalSpendBdt    Decimal   @map("total_spend_bdt") @db.Decimal(14, 2)
+  totalReach       Int       @default(0) @map("total_reach")
+  totalImpressions Int       @default(0) @map("total_impressions")
+  totalClicks      Int       @default(0) @map("total_clicks")
+  campaigns        Json
+  emailSentAt      DateTime? @map("email_sent_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dateStr])
+  @@index([dateStr])
+  @@map("daily_spend_snapshots")
 }

@@ -88,7 +88,7 @@ export default function SpendChart({ data }: Props) {
   const trendPct = prev > 0 ? (((last - prev) / prev) * 100).toFixed(1) : '0';
 
   const metricConfig = {
-    spend: { label: 'Spend', color: '#ef4444', format: (v: number) => `$${v.toFixed(2)}`, totalFmt: (v: number) => `$${v.toFixed(0)}`, gradient: 'spendGrad' },
+    spend: { label: 'Spend', color: '#ef4444', format: (v: number) => `$${v.toFixed(2)}`, totalFmt: (v: number) => `$${v.toFixed(2)}`, gradient: 'spendGrad' },
     reach: { label: 'Reach', color: '#3b82f6', format: (v: number) => v.toLocaleString(), totalFmt: (v: number) => v.toLocaleString(), gradient: 'reachGrad' },
     impressions: { label: 'Impressions', color: '#6366f1', format: (v: number) => v.toLocaleString(), totalFmt: (v: number) => v.toLocaleString(), gradient: 'impressGrad' },
   };
@@ -140,7 +140,7 @@ export default function SpendChart({ data }: Props) {
             <p className="text-sm font-bold text-gray-900 mt-0.5">{noData ? '—' : cfg.format(avg)}</p>
           </div>
           <div className="rounded-lg bg-gray-50 px-3 py-2.5">
-            <p className="text-xs text-gray-400">Yesterday</p>
+            <p className="text-xs text-gray-400">Trend</p>
             {noData ? (
               <p className="text-sm font-bold text-gray-900 mt-0.5">—</p>
             ) : (

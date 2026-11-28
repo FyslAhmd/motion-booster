@@ -20,11 +20,6 @@ type DatePreset =
   | 'maximum'
   | 'custom';
 
-type AssignmentRef = {
-  metaObjectId: string;
-  metaAccountId: string;
-};
-
 type UserBudgetRow = {
   id: string;
   totalBudget?: number;
@@ -32,10 +27,14 @@ type UserBudgetRow = {
   createdAt?: string;
 };
 
-type AssignmentsResponse = {
+type OverviewInsightsResponse = {
   success?: boolean;
+  error?: string;
   data?: {
-    campaigns?: AssignmentRef[];
+    source?: 'snapshot' | 'live';
+    lifetimeSpendUsd?: number;
+    insights?: InsightRow[];
+    dailySpend?: InsightRow[];
   };
 };
 
@@ -50,91 +49,11 @@ type SectionSummary = {
   joinedDate: string | null;
 };
 
-function toUsd(value?: string) {
-  const n = Number.parseFloat(String(value ?? '0'));
-  return Number.isFinite(n) ? n : 0;
-}
-
-function toInt(value?: string) {
-  const n = Number.parseInt(String(value ?? '0'), 10);
-  return Number.isFinite(n) ? n : 0;
-}
-
-function buildDateQuery(preset: DatePreset, since: string, until: string) {
+function buildOverviewQuery(preset: DatePreset, since: string, until: string) {
   if (preset === 'custom' && since && until) {
-    return `since=${encodeURIComponent(since)}&until=${encodeURIComponent(until)}`;
+    return `date_preset=custom&since=${encodeURIComponent(since)}&until=${encodeURIComponent(until)}`;
   }
-  return `date_preset=${preset}`;
-}
-
-function toIsoDateLocal(date: Date) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-function getDateWindow(
-  preset: DatePreset,
-  customSince: string,
-  customUntil: string,
-  dailyRows: InsightRow[],
-) {
-  const today = new Date();
-  const end = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-
-  const daysBack = (days: number) => {
-    const start = new Date(end);
-    start.setDate(start.getDate() - (days - 1));
-    return { since: toIsoDateLocal(start), until: toIsoDateLocal(end) };
-  };
-
-  if (preset === 'custom' && customSince && customUntil) {
-    return { since: customSince, until: customUntil };
-  }
-
-  switch (preset) {
-    case 'today':
-      return { since: toIsoDateLocal(end), until: toIsoDateLocal(end) };
-    case 'yesterday': {
-      const d = new Date(end);
-      d.setDate(d.getDate() - 1);
-      const day = toIsoDateLocal(d);
-      return { since: day, until: day };
-    }
-    case 'last_7d':
-      return daysBack(7);
-    case 'last_14d':
-      return daysBack(14);
-    case 'last_30d':
-      return daysBack(30);
-    case 'last_90d':
-      return daysBack(90);
-    case 'this_month': {
-      const start = new Date(end.getFullYear(), end.getMonth(), 1);
-      return { since: toIsoDateLocal(start), until: toIsoDateLocal(end) };
-    }
-    case 'last_month': {
-      const start = new Date(end.getFullYear(), end.getMonth() - 1, 1);
-      const until = new Date(end.getFullYear(), end.getMonth(), 0);
-      return { since: toIsoDateLocal(start), until: toIsoDateLocal(until) };
-    }
-    case 'maximum': {
-      if (dailyRows.length === 0) {
-        return { since: toIsoDateLocal(end), until: toIsoDateLocal(end) };
-      }
-      const sorted = dailyRows
-        .map((r) => r.date_start)
-        .filter(Boolean)
-        .sort((a, b) => a.localeCompare(b));
-      return {
-        since: sorted[0] || toIsoDateLocal(end),
-        until: sorted[sorted.length - 1] || toIsoDateLocal(end),
-      };
-    }
-    default:
-      return daysBack(30);
-  }
+  return `date_preset=${encodeURIComponent(preset)}`;
 }
 
 function formatUsd(n: number | null | undefined) {
@@ -160,7 +79,7 @@ function formatJoinedDate(date: string | null) {
 
 function ClientOverviewCard({ summary }: { summary: SectionSummary }) {
   const infoItems = [
-    { label: 'Total Spend', value: formatUsd(summary.totalSpend), highlight: true },
+    { label: 'Lifetime Spend', value: formatUsd(summary.totalSpend), highlight: true },
     { label: 'Joined Date', value: formatJoinedDate(summary.joinedDate), highlight: false },
   ];
 
@@ -263,146 +182,39 @@ export default function ClientMetaOverviewSection() {
     setError('');
 
     try {
-      const dateQ = buildDateQuery(datePreset, customSince, customUntil);
+      const dateQ = buildOverviewQuery(datePreset, customSince, customUntil);
 
-      const [assignRes, budgetRes] = await Promise.all([
-        fetch(`/api/v1/admin/meta-assignments/users/${encodeURIComponent(user.id)}`, { cache: 'no-store' }),
-        fetch('/api/v1/admin/user-budgets', { cache: 'no-store', credentials: 'include' }),
+      const [overviewRes, budgetRes] = await Promise.all([
+        fetch(`/api/v1/client/overview-insights?${dateQ}`, {
+          cache: 'no-store',
+          credentials: 'include',
+        }),
+        fetch('/api/v1/admin/user-budgets', {
+          cache: 'no-store',
+          credentials: 'include',
+        }),
       ]);
 
-      const assignJson = (await assignRes.json()) as AssignmentsResponse;
-      const budgetJson = (await budgetRes.json()) as UserBudgetsResponse;
+      const [overviewJson, budgetJson] = (await Promise.all([
+        overviewRes.json(),
+        budgetRes.json().catch(() => ({ success: false })),
+      ])) as [OverviewInsightsResponse, UserBudgetsResponse];
 
-      if (!assignJson?.success) {
-        throw new Error('Failed to load assigned campaigns');
-      }
-
-      const campaigns = Array.isArray(assignJson?.data?.campaigns) ? assignJson.data.campaigns : [];
-      const grouped = new Map<string, Set<string>>();
-      for (const row of campaigns) {
-        if (!row?.metaAccountId || !row?.metaObjectId) continue;
-        if (!grouped.has(row.metaAccountId)) grouped.set(row.metaAccountId, new Set());
-        grouped.get(row.metaAccountId)?.add(row.metaObjectId);
+      if (!overviewRes.ok || !overviewJson?.success || !overviewJson.data) {
+        throw new Error(overviewJson?.error || 'Failed to load Meta insights');
       }
 
       const userBudgetRow = Array.isArray(budgetJson?.data)
         ? budgetJson.data.find((r) => r.id === user.id)
         : null;
 
-      const periodRowsByAccount = await Promise.all(
-        Array.from(grouped.entries()).map(async ([accountId, ids]) => {
-          const [periodRes, dailyRes, maxRes] = await Promise.all([
-            fetch(`/api/v1/meta/insights?type=campaigns&${dateQ}&account_id=${encodeURIComponent(accountId)}`, {
-              cache: 'no-store',
-            }).then((r) => r.json()),
-            fetch(`/api/v1/meta/insights?type=campaigns&${dateQ}&time_increment=1&account_id=${encodeURIComponent(accountId)}`, {
-              cache: 'no-store',
-            }).then((r) => r.json()),
-            fetch(`/api/v1/meta/insights?type=campaigns&date_preset=maximum&account_id=${encodeURIComponent(accountId)}`, {
-              cache: 'no-store',
-            }).then((r) => r.json()),
-          ]);
-
-          const periodRows: InsightRow[] = Array.isArray(periodRes?.data)
-            ? periodRes.data.filter((row: InsightRow) => row.campaign_id && ids.has(String(row.campaign_id)))
-            : [];
-
-          const dailyRows: InsightRow[] = Array.isArray(dailyRes?.data)
-            ? dailyRes.data.filter((row: InsightRow) => row.campaign_id && ids.has(String(row.campaign_id)))
-            : [];
-
-          const maxRows: InsightRow[] = Array.isArray(maxRes?.data)
-            ? maxRes.data.filter((row: InsightRow) => row.campaign_id && ids.has(String(row.campaign_id)))
-            : [];
-
-          return { periodRows, dailyRows, maxRows };
-        }),
-      );
-
-      const flatPeriodRows = periodRowsByAccount.flatMap((entry) => entry.periodRows);
-      const flatDailyRows = periodRowsByAccount.flatMap((entry) => entry.dailyRows);
-      const flatMaxRows = periodRowsByAccount.flatMap((entry) => entry.maxRows);
-
-      let spend = 0;
-      let reach = 0;
-      let impressions = 0;
-      let clicks = 0;
-
-      for (const row of flatPeriodRows) {
-        spend += toUsd(row.spend);
-        reach += toInt(row.reach);
-        impressions += toInt(row.impressions);
-        clicks += toInt(row.clicks);
-      }
-
-      const dailyMap = new Map<string, { spend: number; reach: number; impressions: number }>();
-      for (const row of flatDailyRows) {
-        const rowSpend = toUsd(row.spend);
-        const rowReach = toInt(row.reach);
-        const rowImpressions = toInt(row.impressions);
-
-        const key = row.date_start;
-        const prev = dailyMap.get(key) ?? { spend: 0, reach: 0, impressions: 0 };
-        dailyMap.set(key, {
-          spend: prev.spend + rowSpend,
-          reach: prev.reach + rowReach,
-          impressions: prev.impressions + rowImpressions,
-        });
-      }
-
-      const ctr = impressions > 0 ? (clicks / impressions) * 100 : 0;
-      const cpc = clicks > 0 ? spend / clicks : 0;
-      const cpm = impressions > 0 ? (spend / impressions) * 1000 : 0;
-      const frequency = reach > 0 ? impressions / reach : 0;
-
-      const aggregatedInsight: InsightRow[] =
-        flatPeriodRows.length === 0
-          ? []
-          : [
-              {
-                spend: spend.toFixed(2),
-                reach: String(reach),
-                impressions: String(impressions),
-                clicks: String(clicks),
-                ctr: ctr.toFixed(2),
-                cpc: cpc.toFixed(2),
-                cpm: cpm.toFixed(2),
-                frequency: frequency.toFixed(2),
-                date_start: flatPeriodRows[0]?.date_start || '',
-                date_stop: flatPeriodRows[flatPeriodRows.length - 1]?.date_stop || '',
-              },
-            ];
-
-      const dateWindow = getDateWindow(datePreset, customSince, customUntil, flatDailyRows);
-      const startDate = new Date(`${dateWindow.since}T00:00:00`);
-      const endDate = new Date(`${dateWindow.until}T00:00:00`);
-
-      const normalizedDailyRows: InsightRow[] = [];
-      for (
-        const d = new Date(startDate);
-        d.getTime() <= endDate.getTime();
-        d.setDate(d.getDate() + 1)
-      ) {
-        const date = toIsoDateLocal(d);
-        const val = dailyMap.get(date) ?? { spend: 0, reach: 0, impressions: 0 };
-        normalizedDailyRows.push({
-          date_start: date,
-          date_stop: date,
-          spend: val.spend.toFixed(2),
-          reach: String(val.reach),
-          impressions: String(val.impressions),
-        });
-      }
-
-      const totalSpend = flatMaxRows.reduce((sum, row) => sum + toUsd(row.spend), 0);
-
       setSummary({
-        totalSpend,
+        totalSpend: Number(overviewJson.data.lifetimeSpendUsd || 0),
         balance: userBudgetRow ? Number(userBudgetRow.balance || 0) : null,
         joinedDate: userBudgetRow?.createdAt || null,
       });
-      setInsights(aggregatedInsight);
-      setDailySpend(normalizedDailyRows);
+      setInsights(Array.isArray(overviewJson.data.insights) ? overviewJson.data.insights : []);
+      setDailySpend(Array.isArray(overviewJson.data.dailySpend) ? overviewJson.data.dailySpend : []);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Failed to load Meta data';
       setError(msg);

@@ -1,15 +1,29 @@
 import { prisma } from '@/lib/db/prisma';
+import type { Prisma } from '@/lib/generated/prisma';
 import {
-  metaFetch,
   fetchSingleCampaignInsights,
   fetchAdSetsByCampaign,
   type TimeRange,
 } from '@/lib/meta/client';
-import { deriveDeliveryStatus } from '@/lib/meta/derive-status';
+import { deriveDeliveryStatus, type CampaignLike } from '@/lib/meta/derive-status';
 import { sendDailySpendReportEmail } from '@/lib/server/mailer';
 import { logActivity } from '@/lib/server/activity-history';
+import {
+  FX_RATE_BDT_PER_USD,
+  centsToBdt,
+  centsToUsd,
+  ensureDailySpendSnapshotsStorage,
+  fetchCampaignNodesByIds,
+  fetchFilteredAccountCampaignInsights,
+  formatDateStrLong,
+  getDhakaDateParts,
+  metaGetWithRetry,
+  normalizeActId,
+  toSafeInt,
+  usdToCents,
+} from '@/lib/server/client-spend';
 
-export const FX_RATE_BDT_PER_USD = 145;
+export { FX_RATE_BDT_PER_USD };
 
 export interface CampaignSpendMetric {
   campaignId: string;
@@ -41,6 +55,7 @@ export interface UserDailySpendReport {
   dateFormatted: string;
   totalSpendUsd: number;
   totalSpendBdt: number;
+  totalReach: number;
   totalImpressions: number;
   totalClicks: number;
   resultsSummary: Array<{ label: string; value: number }>;
@@ -151,24 +166,43 @@ const OBJECTIVE_TO_GOAL: Record<string, string> = {
   VIDEO_VIEWS: 'THRUPLAY',
 };
 
-function parseCampaignInsights(insight: any) {
+interface MetaActionEntry {
+  action_type?: string;
+  value?: string | number;
+}
+
+interface RawCampaignInsight {
+  campaign_id?: string;
+  campaign_name?: string;
+  spend?: string | number;
+  reach?: string | number;
+  impressions?: string | number;
+  clicks?: string | number;
+  cpc?: string | number;
+  ctr?: string | number;
+  actions?: MetaActionEntry[];
+  cost_per_action_type?: MetaActionEntry[];
+}
+
+function parseCampaignInsights(insight: RawCampaignInsight | null) {
   if (!insight) return null;
-  const actions = insight.actions || [];
-  const costs = insight.cost_per_action_type || [];
+  const actions = Array.isArray(insight.actions) ? insight.actions : [];
+  const costs = Array.isArray(insight.cost_per_action_type) ? insight.cost_per_action_type : [];
 
   const getAction = (type: string) =>
-    Number(actions.find((a: any) => a.action_type === type)?.value || 0);
+    Number(actions.find((a) => a.action_type === type)?.value || 0);
   const getCost = (type: string) =>
-    Number(costs.find((a: any) => a.action_type === type)?.value || 0);
+    Number(costs.find((a) => a.action_type === type)?.value || 0);
 
-  const rawSpend = Number.parseFloat(String(insight.spend ?? '0'));
-  const spend = Number.isFinite(rawSpend) ? rawSpend : 0;
+  const spendCents = usdToCents(insight.spend);
+  const spend = centsToUsd(spendCents);
 
   return {
     spend,
-    reach: Number(insight.reach || 0),
-    impressions: Number(insight.impressions || 0),
-    clicks: Number(insight.clicks || 0),
+    spendCents,
+    reach: toSafeInt(insight.reach),
+    impressions: toSafeInt(insight.impressions),
+    clicks: toSafeInt(insight.clicks),
     cpc: Number(insight.cpc || 0),
     ctr: Number(insight.ctr || 0),
     actions,
@@ -178,10 +212,10 @@ function parseCampaignInsights(insight: any) {
   };
 }
 
-function detectGoalFromActions(actions: any[]): string | undefined {
+function detectGoalFromActions(actions: MetaActionEntry[]): string | undefined {
   if (!Array.isArray(actions) || actions.length === 0) return undefined;
   const hasAction = (types: string[]) =>
-    actions.some((a) => types.includes(a.action_type) && Number(a.value || 0) > 0);
+    actions.some((a) => typeof a.action_type === 'string' && types.includes(a.action_type) && Number(a.value || 0) > 0);
 
   if (hasAction(['onsite_conversion.total_messaging_connection', 'onsite_conversion.messaging_conversation_started_7d'])) {
     return 'CONVERSATIONS';
@@ -275,36 +309,11 @@ function resolveDynamicInsightMetric(
  * offsetDays = -1 returns yesterday's date in Dhaka time.
  */
 export function getDhakaDate(offsetDays = -1): { dateStr: string; formatted: string } {
-  const now = new Date();
-  const utcTime = now.getTime() + now.getTimezoneOffset() * 60000;
-  const dhakaOffset = 6 * 60 * 60000; // UTC+6
-  const dhakaDate = new Date(utcTime + dhakaOffset);
-
-  dhakaDate.setDate(dhakaDate.getDate() + offsetDays);
-
-  const year = dhakaDate.getFullYear();
-  const month = String(dhakaDate.getMonth() + 1).padStart(2, '0');
-  const day = String(dhakaDate.getDate()).padStart(2, '0');
-  const dateStr = `${year}-${month}-${day}`;
-
-  const formatted = dhakaDate.toLocaleDateString('en-US', {
-    weekday: 'long',
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-    timeZone: 'Asia/Dhaka',
-  });
-
-  return { dateStr, formatted };
+  return getDhakaDateParts(offsetDays);
 }
 
-/** Helper to pause execution briefly to prevent hitting Meta API rate limits */
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 /**
- * Fetches yesterday's metrics for a single Meta campaign.
- * If Meta returns no insights (e.g. 0 spend/impressions),
- * it queries the campaign node for its name and status.
+ * Fetches yesterday's metrics for a single Meta campaign using retry-hardened calls.
  */
 export async function fetchCampaignDailyMetrics(
   campaignId: string,
@@ -312,111 +321,45 @@ export async function fetchCampaignDailyMetrics(
 ): Promise<CampaignSpendMetric> {
   const timeRange: TimeRange = { since: dateStr, until: dateStr };
 
-  try {
-    // 1. Fetch campaign details and yesterday's insights in parallel
-    const [basic, insights] = await Promise.all([
-      metaFetch<{
-        name?: string;
-        status?: string;
-        effective_status?: string;
-        configured_status?: string;
-        stop_time?: string;
-        start_time?: string;
-        daily_budget?: string;
-        lifetime_budget?: string;
-        budget_remaining?: string;
-        spend_cap?: string;
-        objective?: string;
-      }>(`/${campaignId}`, {
-        fields: 'name,status,effective_status,configured_status,stop_time,start_time,daily_budget,lifetime_budget,budget_remaining,spend_cap,objective',
-      }).catch(() => null),
-      fetchSingleCampaignInsights(campaignId, undefined, timeRange).catch(() => null),
-    ]);
+  const [basic, insights] = await Promise.all([
+    metaGetWithRetry<{
+      name?: string;
+      status?: string;
+      effective_status?: string;
+      configured_status?: string;
+      stop_time?: string;
+      start_time?: string;
+      daily_budget?: string;
+      lifetime_budget?: string;
+      budget_remaining?: string;
+      spend_cap?: string;
+      objective?: string;
+    }>(`/${campaignId}`, {
+      fields: 'name,status,effective_status,configured_status,stop_time,start_time,daily_budget,lifetime_budget,budget_remaining,spend_cap,objective',
+    }),
+    fetchSingleCampaignInsights(campaignId, undefined, timeRange),
+  ]);
 
-    const delivery = basic ? deriveDeliveryStatus(basic as any) : null;
-    const status = delivery?.key || basic?.effective_status || basic?.status || 'UNKNOWN';
+  const delivery = basic
+    ? deriveDeliveryStatus({
+        ...basic,
+        effective_status: basic.effective_status || '',
+        status: basic.status || '',
+      } satisfies CampaignLike)
+    : null;
+  const status = delivery?.key || basic?.effective_status || basic?.status || 'UNKNOWN';
 
-    const row = Array.isArray(insights) && insights.length > 0 ? (insights[0] as Record<string, any>) : null;
-    const parsed = parseCampaignInsights(row);
-    const spendUsd = parsed?.spend || 0;
+  const row = Array.isArray(insights) && insights.length > 0 ? (insights[0] as RawCampaignInsight) : null;
+  const parsed = parseCampaignInsights(row);
+  const spendCents = parsed?.spendCents || 0;
+  const spendUsd = centsToUsd(spendCents);
 
-    // Fast-path: If campaign is NOT active AND had zero spend (< $0.005) yesterday, skip further processing
-    if (status !== 'ACTIVE' && spendUsd < 0.005) {
-      return {
-        campaignId,
-        campaignName: basic?.name || `Campaign ${campaignId}`,
-        status,
-        objective: basic?.objective,
-        resultLabel: 'Results',
-        resultValue: 0,
-        costLabel: 'Cost / Result',
-        costPerResultUsd: 0,
-        costPerResultBdt: 0,
-        spendUsd: 0,
-        spendBdt: 0,
-        impressions: 0,
-        clicks: 0,
-        cpc: 0,
-        ctr: 0,
-      };
-    }
-
-    // 2. For campaigns that are ACTIVE or had spend > 0 yesterday, fetch adsets for goal resolution
-    const adSetsRes = await fetchAdSetsByCampaign(campaignId, 25).catch(() => null);
-    const adSets = (adSetsRes?.data || []) as Array<{ optimization_goal?: string }>;
-    let dominantGoal: string | undefined;
-
-    if (adSets.length > 0) {
-      const countMap = new Map<string, number>();
-      for (const a of adSets) {
-        if (a.optimization_goal) {
-          countMap.set(a.optimization_goal, (countMap.get(a.optimization_goal) || 0) + 1);
-        }
-      }
-      dominantGoal = [...countMap.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-    }
-
-    if (!dominantGoal && basic?.objective) {
-      dominantGoal = OBJECTIVE_TO_GOAL[basic.objective];
-    }
-
-    if (!dominantGoal && parsed?.actions) {
-      dominantGoal = detectGoalFromActions(parsed.actions);
-    }
-
-    const dynamic = resolveDynamicInsightMetric(parsed, dominantGoal);
-    const spendBdt = Math.round(spendUsd * FX_RATE_BDT_PER_USD * 100) / 100;
-    const impressions = parsed?.impressions || 0;
-    const clicks = parsed?.clicks || 0;
-    const cpc = parsed?.cpc || 0;
-    const ctr = parsed?.ctr || 0;
-
-    const costPerResultUsd = Math.round(dynamic.costValue * 10000) / 10000;
-    const costPerResultBdt = Math.round(dynamic.costValue * FX_RATE_BDT_PER_USD * 100) / 100;
-
+  if (status !== 'ACTIVE' && spendCents === 0) {
     return {
       campaignId,
-      campaignName: row?.campaign_name || basic?.name || `Campaign ${campaignId}`,
+      campaignName: basic?.name || `Campaign ${campaignId}`,
       status,
       objective: basic?.objective,
-      resultLabel: dynamic.metricLabel,
-      resultValue: dynamic.metricValue,
-      costLabel: dynamic.costLabel,
-      costPerResultUsd,
-      costPerResultBdt,
-      spendUsd,
-      spendBdt,
-      impressions,
-      clicks,
-      cpc,
-      ctr,
-    };
-  } catch (err) {
-    console.warn(`[daily-spend] Failed to fetch metrics for campaign ${campaignId}:`, err);
-    return {
-      campaignId,
-      campaignName: `Campaign ${campaignId}`,
-      status: 'UNKNOWN',
       resultLabel: 'Results',
       resultValue: 0,
       costLabel: 'Cost / Result',
@@ -430,10 +373,54 @@ export async function fetchCampaignDailyMetrics(
       ctr: 0,
     };
   }
+
+  const adSetsRes = await fetchAdSetsByCampaign(campaignId, 25).catch(() => null);
+  const adSets = (adSetsRes?.data || []) as Array<{ optimization_goal?: string }>;
+  let dominantGoal: string | undefined;
+
+  if (adSets.length > 0) {
+    const countMap = new Map<string, number>();
+    for (const a of adSets) {
+      if (a.optimization_goal) {
+        countMap.set(a.optimization_goal, (countMap.get(a.optimization_goal) || 0) + 1);
+      }
+    }
+    dominantGoal = [...countMap.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+  }
+
+  if (!dominantGoal && basic?.objective) {
+    dominantGoal = OBJECTIVE_TO_GOAL[basic.objective];
+  }
+
+  if (!dominantGoal && parsed?.actions) {
+    dominantGoal = detectGoalFromActions(parsed.actions);
+  }
+
+  const dynamic = resolveDynamicInsightMetric(parsed, dominantGoal);
+  const spendBdt = centsToBdt(spendCents);
+
+  return {
+    campaignId,
+    campaignName: row?.campaign_name || basic?.name || `Campaign ${campaignId}`,
+    status,
+    objective: basic?.objective,
+    resultLabel: dynamic.metricLabel,
+    resultValue: dynamic.metricValue,
+    costLabel: dynamic.costLabel,
+    costPerResultUsd: Math.round(dynamic.costValue * 10000) / 10000,
+    costPerResultBdt: Math.round(dynamic.costValue * FX_RATE_BDT_PER_USD * 100) / 100,
+    spendUsd,
+    spendBdt,
+    impressions: parsed?.impressions || 0,
+    clicks: parsed?.clicks || 0,
+    cpc: parsed?.cpc || 0,
+    ctr: parsed?.ctr || 0,
+  };
 }
 
 /**
- * Builds the daily spend report for a specific user across all their assigned campaigns.
+ * Builds the daily spend report for a specific user across all their assigned campaigns
+ * using the shared bulk filtered Meta engine (with retries, zero silent $0 drops).
  */
 export async function generateUserDailySpendReport(
   userId: string,
@@ -463,10 +450,17 @@ export async function generateUserDailySpendReport(
     },
     select: {
       metaObjectId: true,
+      metaAccountId: true,
     },
   });
 
-  const campaignIds = Array.from(new Set(assignments.map((a) => a.metaObjectId)));
+  const assignmentByCampaign = new Map<string, string>();
+  for (const a of assignments) {
+    if (!a.metaObjectId || assignmentByCampaign.has(a.metaObjectId)) continue;
+    assignmentByCampaign.set(a.metaObjectId, a.metaAccountId);
+  }
+
+  const campaignIds = Array.from(assignmentByCampaign.keys());
   if (campaignIds.length === 0) {
     return null;
   }
@@ -474,45 +468,141 @@ export async function generateUserDailySpendReport(
   const { dateStr, formatted } = targetDateStr
     ? {
         dateStr: targetDateStr,
-        formatted: new Date(targetDateStr).toLocaleDateString('en-US', {
-          weekday: 'long',
-          year: 'numeric',
-          month: 'long',
-          day: 'numeric',
-          timeZone: 'Asia/Dhaka',
-        }),
+        formatted: formatDateStrLong(targetDateStr),
       }
     : getDhakaDate(-1);
 
-  const campaignMetrics: CampaignSpendMetric[] = [];
-  let totalSpendUsd = 0;
+  // Batch-fetch campaign metadata (throws on transient/API failures after retries)
+  const nodesMap = await fetchCampaignNodesByIds(campaignIds, { bypassCache: true });
+
+  // Group campaigns by true Meta account_id (falling back to stored metaAccountId)
+  const groupedByAccount = new Map<string, string[]>();
+  for (const cid of campaignIds) {
+    const node = nodesMap.get(cid);
+    const actId =
+      normalizeActId(node?.account_id) ||
+      normalizeActId(assignmentByCampaign.get(cid));
+    if (!actId) continue;
+    const list = groupedByAccount.get(actId) ?? [];
+    list.push(cid);
+    groupedByAccount.set(actId, list);
+  }
+
+  // Batch-fetch yesterday's insights per account filtered to user's assigned campaigns
+  const insightFields = [
+    'campaign_id',
+    'campaign_name',
+    'spend',
+    'impressions',
+    'clicks',
+    'cpc',
+    'ctr',
+    'reach',
+    'frequency',
+    'actions',
+    'cost_per_action_type',
+    'date_start',
+    'date_stop',
+  ].join(',');
+
+  const insightRowsByAccount = await Promise.all(
+    Array.from(groupedByAccount.entries()).map(([actId, ids]) =>
+      fetchFilteredAccountCampaignInsights(actId, ids, {
+        fields: insightFields,
+        timeRange: { since: dateStr, until: dateStr },
+        bypassCache: true,
+      }),
+    ),
+  );
+
+  const flatInsightRows = insightRowsByAccount.flat();
+  const insightByCampaign = new Map<string, RawCampaignInsight>();
+  let allSpendCents = 0;
+  let totalReach = 0;
   let totalImpressions = 0;
   let totalClicks = 0;
 
-  // Process campaigns sequentially with gentle throttling (120ms)
-  for (const cid of campaignIds) {
-    const metric = await fetchCampaignDailyMetrics(cid, dateStr);
+  for (const row of flatInsightRows) {
+    const cid = String(row.campaign_id || '');
+    if (!cid) continue;
+    insightByCampaign.set(cid, row as RawCampaignInsight);
+    allSpendCents += usdToCents(row.spend);
+    totalReach += toSafeInt(row.reach);
+    totalImpressions += toSafeInt(row.impressions);
+    totalClicks += toSafeInt(row.clicks);
+  }
 
-    // Include campaigns that are currently ACTIVE, or paused/inactive with spend >= $0.01 (or any spend > 0)
-    const hasSpend = metric.spendUsd >= 0.01 || metric.spendUsd > 0.0001;
-    const shouldInclude = metric.status === 'ACTIVE' || hasSpend;
+  const campaignMetrics: CampaignSpendMetric[] = [];
+
+  for (const cid of campaignIds) {
+    const node = nodesMap.get(cid);
+    const delivery = node
+      ? deriveDeliveryStatus({
+          ...node,
+          effective_status: node.effective_status || '',
+          status: node.status || '',
+        } satisfies CampaignLike)
+      : null;
+    const status = delivery?.key || node?.effective_status || node?.status || 'UNKNOWN';
+
+    const row = insightByCampaign.get(cid) ?? null;
+    const parsed = parseCampaignInsights(row);
+    const spendCents = parsed?.spendCents || 0;
+
+    // Include campaigns that are ACTIVE, or paused/inactive with spend > 0 yesterday
+    const shouldInclude = status === 'ACTIVE' || spendCents > 0;
     if (!shouldInclude) {
       continue;
     }
 
-    campaignMetrics.push(metric);
-    totalSpendUsd += metric.spendUsd;
-    totalImpressions += metric.impressions;
-    totalClicks += metric.clicks;
-    await sleep(120);
+    // Adset goal lookup is purely cosmetic for result labels (safe fallback to objective/actions)
+    const adSetsRes = await fetchAdSetsByCampaign(cid, 25).catch(() => null);
+    const adSets = (adSetsRes?.data || []) as Array<{ optimization_goal?: string }>;
+    let dominantGoal: string | undefined;
+
+    if (adSets.length > 0) {
+      const countMap = new Map<string, number>();
+      for (const a of adSets) {
+        if (a.optimization_goal) {
+          countMap.set(a.optimization_goal, (countMap.get(a.optimization_goal) || 0) + 1);
+        }
+      }
+      dominantGoal = [...countMap.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+    }
+
+    if (!dominantGoal && node?.objective) {
+      dominantGoal = OBJECTIVE_TO_GOAL[node.objective];
+    }
+
+    if (!dominantGoal && parsed?.actions) {
+      dominantGoal = detectGoalFromActions(parsed.actions);
+    }
+
+    const dynamic = resolveDynamicInsightMetric(parsed, dominantGoal);
+
+    campaignMetrics.push({
+      campaignId: cid,
+      campaignName: row?.campaign_name || node?.name || `Campaign ${cid}`,
+      status,
+      objective: node?.objective,
+      resultLabel: dynamic.metricLabel,
+      resultValue: dynamic.metricValue,
+      costLabel: dynamic.costLabel,
+      costPerResultUsd: Math.round(dynamic.costValue * 10000) / 10000,
+      costPerResultBdt: Math.round(dynamic.costValue * FX_RATE_BDT_PER_USD * 100) / 100,
+      spendUsd: centsToUsd(spendCents),
+      spendBdt: centsToBdt(spendCents),
+      impressions: parsed?.impressions || 0,
+      clicks: parsed?.clicks || 0,
+      cpc: parsed?.cpc || 0,
+      ctr: parsed?.ctr || 0,
+    });
   }
 
-  // If user has no active campaigns, return null so no email is sent
+  // If user has no active campaigns and $0 spend yesterday, skip sending
   if (campaignMetrics.length === 0) {
     return null;
   }
-
-  const totalSpendBdt = Math.round(totalSpendUsd * FX_RATE_BDT_PER_USD * 100) / 100;
 
   // Aggregate non-zero key results by label
   const resultsMap = new Map<string, number>();
@@ -530,8 +620,9 @@ export async function generateUserDailySpendReport(
     user,
     dateStr,
     dateFormatted: formatted,
-    totalSpendUsd: Math.round(totalSpendUsd * 100) / 100,
-    totalSpendBdt,
+    totalSpendUsd: centsToUsd(allSpendCents),
+    totalSpendBdt: centsToBdt(allSpendCents),
+    totalReach,
     totalImpressions,
     totalClicks,
     resultsSummary,
@@ -564,6 +655,8 @@ export async function processAllDailySpendReports(options: {
     error?: string;
   }>;
 }> {
+  await ensureDailySpendSnapshotsStorage();
+
   const { dateStr } = options.targetDateStr
     ? { dateStr: options.targetDateStr }
     : getDhakaDate(-1);
@@ -581,7 +674,16 @@ export async function processAllDailySpendReports(options: {
   });
 
   const userIds = assignments.map((a) => a.userId);
-  const results: Array<any> = [];
+  const results: Array<{
+    userId: string;
+    email: string;
+    username: string;
+    campaignsCount: number;
+    totalSpendUsd: number;
+    totalSpendBdt: number;
+    status: 'SENT' | 'DRY_RUN' | 'SKIPPED_ALREADY_SENT' | 'FAILED' | 'NO_CAMPAIGNS';
+    error?: string;
+  }> = [];
   let sentCount = 0;
   let skippedCount = 0;
   let failedCount = 0;
@@ -590,19 +692,25 @@ export async function processAllDailySpendReports(options: {
     try {
       // 2. Check if report was already sent for this date (Idempotency)
       if (!options.force && !options.dryRun) {
-        const existingLog = await prisma.activityHistory.findFirst({
-          where: {
-            userId,
-            eventType: 'CUSTOM_ACTION',
-            action: 'DAILY_SPEND_REPORT_SENT',
-            metadata: {
-              path: ['dateStr'],
-              equals: dateStr,
+        const [existingSnapshot, existingLog] = await Promise.all([
+          prisma.dailySpendSnapshot.findUnique({
+            where: { userId_dateStr: { userId, dateStr } },
+            select: { emailSentAt: true },
+          }),
+          prisma.activityHistory.findFirst({
+            where: {
+              userId,
+              eventType: 'CUSTOM_ACTION',
+              action: 'DAILY_SPEND_REPORT_SENT',
+              metadata: {
+                path: ['dateStr'],
+                equals: dateStr,
+              },
             },
-          },
-        });
+          }),
+        ]);
 
-        if (existingLog) {
+        if (existingSnapshot?.emailSentAt || existingLog) {
           skippedCount++;
           results.push({
             userId,
@@ -659,7 +767,33 @@ export async function processAllDailySpendReports(options: {
         dashboardUrl: process.env.NEXT_PUBLIC_APP_URL || 'https://motionbooster.com',
       });
 
-      // 5. Log activity for audit and idempotency
+      // 5. Persist immutable snapshot so dashboard "Yesterday" matches the email 1:1
+      const sentAt = new Date();
+      await prisma.dailySpendSnapshot.upsert({
+        where: { userId_dateStr: { userId: report.user.id, dateStr: report.dateStr } },
+        create: {
+          userId: report.user.id,
+          dateStr: report.dateStr,
+          totalSpendUsd: report.totalSpendUsd,
+          totalSpendBdt: report.totalSpendBdt,
+          totalReach: report.totalReach,
+          totalImpressions: report.totalImpressions,
+          totalClicks: report.totalClicks,
+          campaigns: report.campaigns as unknown as Prisma.InputJsonValue,
+          emailSentAt: sentAt,
+        },
+        update: {
+          totalSpendUsd: report.totalSpendUsd,
+          totalSpendBdt: report.totalSpendBdt,
+          totalReach: report.totalReach,
+          totalImpressions: report.totalImpressions,
+          totalClicks: report.totalClicks,
+          campaigns: report.campaigns as unknown as Prisma.InputJsonValue,
+          emailSentAt: sentAt,
+        },
+      });
+
+      // 6. Log activity for auditability including per-campaign breakdown
       await logActivity({
         userId: report.user.id,
         eventType: 'CUSTOM_ACTION',
@@ -673,9 +807,16 @@ export async function processAllDailySpendReports(options: {
           campaignsCount: report.campaigns.length,
           totalSpendUsd: report.totalSpendUsd,
           totalSpendBdt: report.totalSpendBdt,
+          totalReach: report.totalReach,
           totalImpressions: report.totalImpressions,
           totalClicks: report.totalClicks,
           resultsSummary: report.resultsSummary,
+          campaigns: report.campaigns.map((c) => ({
+            campaignId: c.campaignId,
+            campaignName: c.campaignName,
+            status: c.status,
+            spendUsd: c.spendUsd,
+          })),
         },
       });
 
@@ -689,7 +830,8 @@ export async function processAllDailySpendReports(options: {
         totalSpendBdt: report.totalSpendBdt,
         status: 'SENT',
       });
-    } catch (userErr: any) {
+    } catch (userErr: unknown) {
+      const errorMessage = userErr instanceof Error ? userErr.message : 'Unknown error';
       console.error(`[daily-spend] Failed to send report for user ${userId}:`, userErr);
       failedCount++;
       results.push({
@@ -700,7 +842,7 @@ export async function processAllDailySpendReports(options: {
         totalSpendUsd: 0,
         totalSpendBdt: 0,
         status: 'FAILED',
-        error: userErr?.message || 'Unknown error',
+        error: errorMessage,
       });
     }
   }
