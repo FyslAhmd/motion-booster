@@ -1,5 +1,4 @@
 import { prisma } from '@/lib/db/prisma';
-import type { Prisma } from '@/lib/generated/prisma';
 import {
   fetchSingleCampaignInsights,
   fetchAdSetsByCampaign,
@@ -15,11 +14,13 @@ import {
   ensureDailySpendSnapshotsStorage,
   fetchCampaignNodesByIds,
   fetchFilteredAccountCampaignInsights,
+  findDailySpendSnapshot,
   formatDateStrLong,
   getDhakaDateParts,
   metaGetWithRetry,
   normalizeActId,
   toSafeInt,
+  upsertDailySpendSnapshot,
   usdToCents,
 } from '@/lib/server/client-spend';
 
@@ -693,10 +694,7 @@ export async function processAllDailySpendReports(options: {
       // 2. Check if report was already sent for this date (Idempotency)
       if (!options.force && !options.dryRun) {
         const [existingSnapshot, existingLog] = await Promise.all([
-          prisma.dailySpendSnapshot.findUnique({
-            where: { userId_dateStr: { userId, dateStr } },
-            select: { emailSentAt: true },
-          }),
+          findDailySpendSnapshot(userId, dateStr),
           prisma.activityHistory.findFirst({
             where: {
               userId,
@@ -769,28 +767,16 @@ export async function processAllDailySpendReports(options: {
 
       // 5. Persist immutable snapshot so dashboard "Yesterday" matches the email 1:1
       const sentAt = new Date();
-      await prisma.dailySpendSnapshot.upsert({
-        where: { userId_dateStr: { userId: report.user.id, dateStr: report.dateStr } },
-        create: {
-          userId: report.user.id,
-          dateStr: report.dateStr,
-          totalSpendUsd: report.totalSpendUsd,
-          totalSpendBdt: report.totalSpendBdt,
-          totalReach: report.totalReach,
-          totalImpressions: report.totalImpressions,
-          totalClicks: report.totalClicks,
-          campaigns: report.campaigns as unknown as Prisma.InputJsonValue,
-          emailSentAt: sentAt,
-        },
-        update: {
-          totalSpendUsd: report.totalSpendUsd,
-          totalSpendBdt: report.totalSpendBdt,
-          totalReach: report.totalReach,
-          totalImpressions: report.totalImpressions,
-          totalClicks: report.totalClicks,
-          campaigns: report.campaigns as unknown as Prisma.InputJsonValue,
-          emailSentAt: sentAt,
-        },
+      await upsertDailySpendSnapshot({
+        userId: report.user.id,
+        dateStr: report.dateStr,
+        totalSpendUsd: report.totalSpendUsd,
+        totalSpendBdt: report.totalSpendBdt,
+        totalReach: report.totalReach,
+        totalImpressions: report.totalImpressions,
+        totalClicks: report.totalClicks,
+        campaigns: report.campaigns,
+        emailSentAt: sentAt,
       });
 
       // 6. Log activity for auditability including per-campaign breakdown

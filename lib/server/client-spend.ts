@@ -95,6 +95,141 @@ export async function ensureDailySpendSnapshotsStorage(): Promise<void> {
   await ensureStoragePromise;
 }
 
+export interface DailySpendSnapshotRow {
+  id: string;
+  userId: string;
+  dateStr: string;
+  totalSpendUsd: number;
+  totalSpendBdt: number;
+  totalReach: number;
+  totalImpressions: number;
+  totalClicks: number;
+  campaigns: unknown;
+  emailSentAt: Date | null;
+}
+
+interface RawSnapshotDbRow {
+  id: string;
+  userId: string;
+  dateStr: string;
+  totalSpendUsd: unknown;
+  totalSpendBdt: unknown;
+  totalReach: number;
+  totalImpressions: number;
+  totalClicks: number;
+  campaigns: unknown;
+  emailSentAt: Date | null;
+}
+
+export async function findDailySpendSnapshot(
+  userId: string,
+  dateStr: string,
+): Promise<DailySpendSnapshotRow | null> {
+  await ensureDailySpendSnapshotsStorage();
+
+  const rows = await prisma.$queryRaw<RawSnapshotDbRow[]>`
+    SELECT
+      id,
+      user_id AS "userId",
+      date_str AS "dateStr",
+      total_spend_usd AS "totalSpendUsd",
+      total_spend_bdt AS "totalSpendBdt",
+      total_reach AS "totalReach",
+      total_impressions AS "totalImpressions",
+      total_clicks AS "totalClicks",
+      campaigns,
+      email_sent_at AS "emailSentAt"
+    FROM daily_spend_snapshots
+    WHERE user_id = ${userId} AND date_str = ${dateStr}
+    LIMIT 1
+  `;
+
+  const row = rows[0];
+  if (!row) return null;
+
+  return {
+    id: row.id,
+    userId: row.userId,
+    dateStr: row.dateStr,
+    totalSpendUsd: Number(row.totalSpendUsd),
+    totalSpendBdt: Number(row.totalSpendBdt),
+    totalReach: Number(row.totalReach || 0),
+    totalImpressions: Number(row.totalImpressions || 0),
+    totalClicks: Number(row.totalClicks || 0),
+    campaigns: row.campaigns,
+    emailSentAt: row.emailSentAt ? new Date(row.emailSentAt) : null,
+  };
+}
+
+export async function upsertDailySpendSnapshot(input: {
+  userId: string;
+  dateStr: string;
+  totalSpendUsd: number;
+  totalSpendBdt: number;
+  totalReach: number;
+  totalImpressions: number;
+  totalClicks: number;
+  campaigns: unknown;
+  emailSentAt: Date | null;
+}): Promise<void> {
+  await ensureDailySpendSnapshotsStorage();
+
+  const id = crypto.randomUUID();
+  const campaignsJson = JSON.stringify(input.campaigns ?? []);
+
+  await prisma.$executeRaw`
+    INSERT INTO daily_spend_snapshots (
+      id,
+      user_id,
+      date_str,
+      total_spend_usd,
+      total_spend_bdt,
+      total_reach,
+      total_impressions,
+      total_clicks,
+      campaigns,
+      email_sent_at,
+      created_at,
+      updated_at
+    )
+    VALUES (
+      ${id},
+      ${input.userId},
+      ${input.dateStr},
+      ${input.totalSpendUsd}::numeric(14,2),
+      ${input.totalSpendBdt}::numeric(14,2),
+      ${input.totalReach}::integer,
+      ${input.totalImpressions}::integer,
+      ${input.totalClicks}::integer,
+      ${campaignsJson}::jsonb,
+      ${input.emailSentAt},
+      NOW(),
+      NOW()
+    )
+    ON CONFLICT (user_id, date_str)
+    DO UPDATE SET
+      total_spend_usd = EXCLUDED.total_spend_usd,
+      total_spend_bdt = EXCLUDED.total_spend_bdt,
+      total_reach = EXCLUDED.total_reach,
+      total_impressions = EXCLUDED.total_impressions,
+      total_clicks = EXCLUDED.total_clicks,
+      campaigns = EXCLUDED.campaigns,
+      email_sent_at = EXCLUDED.email_sent_at,
+      updated_at = NOW()
+  `;
+}
+
+export async function deleteDailySpendSnapshot(
+  userId: string,
+  dateStr: string,
+): Promise<void> {
+  await ensureDailySpendSnapshotsStorage();
+  await prisma.$executeRaw`
+    DELETE FROM daily_spend_snapshots
+    WHERE user_id = ${userId} AND date_str = ${dateStr}
+  `;
+}
+
 // ───────────────────────────────────────────────
 // Dhaka Timezone & Preset Window Helpers
 // ───────────────────────────────────────────────
@@ -675,15 +810,7 @@ export async function getClientOverviewInsights(input: {
     dateWindow.since === dateWindow.until &&
     dateWindow.since < todayDhaka
   ) {
-    await ensureDailySpendSnapshotsStorage();
-    const snapshot = await prisma.dailySpendSnapshot.findUnique({
-      where: {
-        userId_dateStr: {
-          userId: input.userId,
-          dateStr: dateWindow.since,
-        },
-      },
-    });
+    const snapshot = await findDailySpendSnapshot(input.userId, dateWindow.since);
 
     if (snapshot && snapshot.emailSentAt !== null) {
       const spend = Number(snapshot.totalSpendUsd);
