@@ -13,6 +13,13 @@ function isAuthorizedCronRequest(req: NextRequest, authRole?: string): boolean {
     if (token === cronSecret) return true;
   }
 
+  const { searchParams } = new URL(req.url);
+  const querySecret =
+    searchParams.get('secret') ||
+    searchParams.get('cron_secret') ||
+    req.headers.get('x-cron-secret');
+  if (querySecret && querySecret === cronSecret) return true;
+
   return false;
 }
 

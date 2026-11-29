@@ -40,6 +40,7 @@
     "socket.io-client": "^4.8.3",
     "sonner": "^2.0.7",
     "swiper": "^12.1.2",
+    "tsx": "^4.21.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {
@@ -55,7 +56,6 @@
     "prisma": "^6.19.2",
     "puppeteer": "^24.40.0",
     "tailwindcss": "^4",
-    "tsx": "^4.21.0",
     "typescript": "^5"
   },
   "prisma": {
