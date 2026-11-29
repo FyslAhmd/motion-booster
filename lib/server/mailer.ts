@@ -6,13 +6,25 @@ function resetMailerTransporter() {
   cachedTransporter = null;
 }
 
-function isTransientSmtpAuthError(error: unknown): boolean {
+function isRetryableSmtpError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
 
   const typed = error as { code?: string; response?: string; message?: string };
+  const code = String(typed.code || '').toUpperCase();
   const details = `${typed.response || ''} ${typed.message || ''}`.toLowerCase();
 
-  return typed.code === 'EAUTH' && (details.includes('454') || details.includes('try again later'));
+  return (
+    code === 'ECONNECTION' ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ESOCKET' ||
+    code === 'EAUTH' ||
+    details.includes('connection closed') ||
+    details.includes('closed unexpectedly') ||
+    details.includes('socket closed') ||
+    details.includes('try again') ||
+    details.includes('454')
+  );
 }
 
 export function createMailerTransporter() {
@@ -26,6 +38,9 @@ export function createMailerTransporter() {
   }
 
   return nodemailer.createTransport({
+    pool: true,
+    maxConnections: 3,
+    maxMessages: 100,
     host: smtpHost,
     port: smtpPort,
     secure: smtpPort === 465,
@@ -133,7 +148,7 @@ export async function sendPasswordResetOtpEmail(input: {
 
   let lastError: unknown;
 
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       const transporter = getMailerTransporter();
       const info = await transporter.sendMail({
@@ -152,10 +167,9 @@ export async function sendPasswordResetOtpEmail(input: {
     } catch (error) {
       lastError = error;
 
-      // Hostinger sometimes returns temporary auth throttling (EAUTH 454).
-      // Resetting cached transporter and retrying once often recovers.
-      if (attempt === 1 && isTransientSmtpAuthError(error)) {
+      if (attempt < 3 && isRetryableSmtpError(error)) {
         resetMailerTransporter();
+        await new Promise((resolve) => setTimeout(resolve, 1000));
         continue;
       }
 
@@ -253,7 +267,7 @@ export async function sendAdminChatAlertEmail(input: {
 
   let lastError: unknown;
 
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       const transporter = getMailerTransporter();
       const info = await transporter.sendMail({
@@ -273,8 +287,9 @@ export async function sendAdminChatAlertEmail(input: {
     } catch (error) {
       lastError = error;
 
-      if (attempt === 1 && isTransientSmtpAuthError(error)) {
+      if (attempt < 3 && isRetryableSmtpError(error)) {
         resetMailerTransporter();
+        await new Promise((resolve) => setTimeout(resolve, 1000));
         continue;
       }
 
@@ -479,7 +494,7 @@ export async function sendDailySpendReportEmail(input: SendDailySpendEmailInput)
 
   let lastError: unknown;
 
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       const transporter = getMailerTransporter();
       const info = await transporter.sendMail({
@@ -499,8 +514,9 @@ export async function sendDailySpendReportEmail(input: SendDailySpendEmailInput)
     } catch (error) {
       lastError = error;
 
-      if (attempt === 1 && isTransientSmtpAuthError(error)) {
+      if (attempt < 3 && isRetryableSmtpError(error)) {
         resetMailerTransporter();
+        await new Promise((resolve) => setTimeout(resolve, 1000));
         continue;
       }
 
